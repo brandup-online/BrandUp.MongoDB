@@ -2,6 +2,15 @@ using MongoDB.Bson;
 
 namespace BrandUp.MongoDB.Testing.Internals
 {
+    /// <summary>An update the server rejects, carrying the server error code.</summary>
+    internal sealed class BsonUpdateException(int code, string message) : InvalidOperationException(message)
+    {
+        public const int BadValue = 2;
+        public const int TypeMismatch = 14;
+
+        public int Code { get; } = code;
+    }
+
     /// <summary>
     /// Applies a rendered update document to a BSON document in place. Supports the operators
     /// produced by Builders&lt;T&gt;.Update: $set, $unset, $inc, $mul, $min, $max, $rename,
@@ -16,6 +25,16 @@ namespace BrandUp.MongoDB.Testing.Internals
         {
             foreach (var operation in update.Elements)
             {
+                if (operation.Value is BsonDocument fields)
+                {
+                    foreach (var field in fields)
+                    {
+                        EnsureSupportedPath(field.Name);
+                        if (operation.Name == "$rename" && field.Value is BsonString target)
+                            EnsureSupportedPath(target.Value);
+                    }
+                }
+
                 switch (operation.Name)
                 {
                     case "$set":
@@ -37,8 +56,9 @@ namespace BrandUp.MongoDB.Testing.Internals
                         foreach (var field in operation.Value.AsBsonDocument)
                         {
                             var current = GetValue(document, field.Name);
-                            if (current == null || current.IsBsonNull)
-                                SetValue(document, field.Name, field.Value);
+                            // Only a missing field is created; an explicit null is a non-numeric value the server rejects.
+                            if (current == null)
+                                SetValue(document, field.Name, EnsureNumericOperand("$inc", field.Value));
                             else
                                 SetValue(document, field.Name, AddNumeric(current, field.Value));
                         }
@@ -47,8 +67,8 @@ namespace BrandUp.MongoDB.Testing.Internals
                         foreach (var field in operation.Value.AsBsonDocument)
                         {
                             var current = GetValue(document, field.Name);
-                            if (current == null || current.IsBsonNull)
-                                SetValue(document, field.Name, MultiplyNumeric(field.Value, new BsonInt32(0)));
+                            if (current == null)
+                                SetValue(document, field.Name, MultiplyNumeric(EnsureNumericOperand("$mul", field.Value), new BsonInt32(0)));
                             else
                                 SetValue(document, field.Name, MultiplyNumeric(current, field.Value));
                         }
@@ -160,6 +180,22 @@ namespace BrandUp.MongoDB.Testing.Internals
             }
         }
 
+        static void EnsureSupportedPath(string path)
+        {
+            foreach (var segment in path.Split('.'))
+            {
+                if (segment.StartsWith('$'))
+                    throw new NotSupportedException($"Positional update operators (\"{path}\") are not supported by the in-memory fake.");
+            }
+        }
+
+        static BsonValue EnsureNumericOperand(string operatorName, BsonValue value)
+        {
+            if (!BsonValueHelper.IsNumeric(value))
+                throw new BsonUpdateException(BsonUpdateException.TypeMismatch, $"Cannot {operatorName[1..]} with non-numeric argument: {value}");
+            return value;
+        }
+
         static IEnumerable<BsonValue> ExpandEach(BsonValue value)
         {
             if (value is BsonDocument doc && doc.Contains("$each"))
@@ -212,30 +248,54 @@ namespace BrandUp.MongoDB.Testing.Internals
 
         static BsonValue AddNumeric(BsonValue left, BsonValue right)
         {
-            if (!BsonValueHelper.IsNumeric(left) || !BsonValueHelper.IsNumeric(right))
-                throw new InvalidOperationException("Cannot apply $inc to a non-numeric value.");
-
-            if (left.BsonType == BsonType.Decimal128 || right.BsonType == BsonType.Decimal128)
-                return new BsonDecimal128(left.AsDecimal + right.AsDecimal);
-            if (left.BsonType == BsonType.Double || right.BsonType == BsonType.Double)
-                return new BsonDouble(left.ToDouble() + right.ToDouble());
-            if (left.BsonType == BsonType.Int64 || right.BsonType == BsonType.Int64)
-                return new BsonInt64(left.ToInt64() + right.ToInt64());
-            return new BsonInt32(left.ToInt32() + right.ToInt32());
+            return ApplyNumeric("$inc", left, right, decimal.Add, (a, b) => a + b, (a, b) => checked(a + b));
         }
 
         static BsonValue MultiplyNumeric(BsonValue left, BsonValue right)
         {
-            if (!BsonValueHelper.IsNumeric(left) || !BsonValueHelper.IsNumeric(right))
-                throw new InvalidOperationException("Cannot apply $mul to a non-numeric value.");
+            return ApplyNumeric("$mul", left, right, decimal.Multiply, (a, b) => a * b, (a, b) => checked(a * b));
+        }
+
+        /// <summary>
+        /// Numeric arithmetic with server semantics: the widest operand type wins, an Int32 overflow is promoted
+        /// to Int64 and an Int64 overflow is rejected.
+        /// </summary>
+        static BsonValue ApplyNumeric(string operatorName, BsonValue left, BsonValue right,
+            Func<decimal, decimal, decimal> decimalOp, Func<double, double, double> doubleOp, Func<long, long, long> int64Op)
+        {
+            EnsureNumericOperand(operatorName, right);
+            if (!BsonValueHelper.IsNumeric(left))
+                throw new BsonUpdateException(BsonUpdateException.TypeMismatch,
+                    $"Cannot apply {operatorName} to a value of non-numeric type {left.BsonType.ToString().ToLowerInvariant()}.");
 
             if (left.BsonType == BsonType.Decimal128 || right.BsonType == BsonType.Decimal128)
-                return new BsonDecimal128(left.AsDecimal * right.AsDecimal);
+            {
+                try
+                {
+                    return new BsonDecimal128(decimalOp(left.ToDecimal(), right.ToDecimal()));
+                }
+                catch (OverflowException)
+                {
+                    throw new NotSupportedException($"{operatorName} on Decimal128 values outside the System.Decimal range (or NaN/Infinity) is not supported by the in-memory fake.");
+                }
+            }
             if (left.BsonType == BsonType.Double || right.BsonType == BsonType.Double)
-                return new BsonDouble(left.ToDouble() * right.ToDouble());
-            if (left.BsonType == BsonType.Int64 || right.BsonType == BsonType.Int64)
-                return new BsonInt64(left.ToInt64() * right.ToInt64());
-            return new BsonInt32(left.ToInt32() * right.ToInt32());
+                return new BsonDouble(doubleOp(left.ToDouble(), right.ToDouble()));
+
+            long result;
+            try
+            {
+                result = int64Op(left.ToInt64(), right.ToInt64());
+            }
+            catch (OverflowException)
+            {
+                throw new BsonUpdateException(BsonUpdateException.BadValue,
+                    $"Failed to apply {operatorName} operations to current value ({left}) due to overflow.");
+            }
+
+            if (left.BsonType == BsonType.Int32 && right.BsonType == BsonType.Int32 && result >= int.MinValue && result <= int.MaxValue)
+                return new BsonInt32((int)result);
+            return new BsonInt64(result);
         }
 
         static BsonValue? GetValue(BsonDocument document, string path)

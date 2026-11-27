@@ -24,9 +24,16 @@ namespace BrandUp.MongoDB.Testing
         public IBsonSerializer<TDocument> DocumentSerializer => collection.DocumentSerializer;
         public MongoCollectionSettings Settings => collection.Settings;
 
-        internal IEnumerable<FakeIndexDescriptor> UniqueIndexes => indexes.Values.Where(it => it.Unique);
+        const int InvalidOptionsCode = 72;
+        const int IndexKeySpecsConflictCode = 86;
 
-        private string Insert(CreateIndexModel<TDocument> indexModel)
+        internal IEnumerable<FakeIndexDescriptor> Indexes => indexes.Values;
+
+        /// <summary>
+        /// Renders and validates an index model without registering it. Returns null for the descriptor when an
+        /// identical index already exists, which a real server treats as a no-op.
+        /// </summary>
+        (string Name, FakeIndexDescriptor? Descriptor) Prepare(CreateIndexModel<TDocument> indexModel)
         {
             if (indexModel == null)
                 throw new ArgumentNullException(nameof(indexModel));
@@ -48,12 +55,13 @@ namespace BrandUp.MongoDB.Testing
             if (indexes.TryGetValue(name.ToLower(), out var existing))
             {
                 if (existing.Keys.Equals(keys))
-                    return name;
+                    return (name, null);
 
-                throw new InvalidOperationException($"An index named \"{name}\" already exists with a different key pattern.");
+                throw DriverExceptionFactory.CreateCommandException(IndexKeySpecsConflictCode,
+                    $"An existing index has the same name as the requested index: {name}.", "createIndexes");
             }
 
-            indexes.Add(name.ToLower(), new FakeIndexDescriptor
+            var descriptor = new FakeIndexDescriptor
             {
                 Name = name,
                 Keys = keys,
@@ -61,9 +69,35 @@ namespace BrandUp.MongoDB.Testing
                 Sparse = options?.Sparse ?? false,
                 PartialFilter = partialFilter,
                 CaseInsensitive = caseInsensitive
-            });
+            };
 
-            return name;
+            collection.EnsureIndexBuildable(descriptor);
+
+            return (name, descriptor);
+        }
+
+        /// <summary>Builds the models as one createIndexes command: when any of them fails, none is registered.</summary>
+        List<string> Create(IEnumerable<CreateIndexModel<TDocument>> models)
+        {
+            ArgumentNullException.ThrowIfNull(models);
+
+            var prepared = new List<(string Name, FakeIndexDescriptor? Descriptor)>();
+            foreach (var model in models)
+            {
+                var item = Prepare(model);
+                if (item.Descriptor != null && prepared.Any(it => it.Descriptor != null && string.Equals(it.Name, item.Name, StringComparison.OrdinalIgnoreCase)))
+                    throw DriverExceptionFactory.CreateCommandException(IndexKeySpecsConflictCode,
+                        $"Index \"{item.Name}\" is specified more than once.", "createIndexes");
+                prepared.Add(item);
+            }
+
+            foreach (var (name, descriptor) in prepared)
+            {
+                if (descriptor != null)
+                    indexes.Add(name.ToLower(), descriptor);
+            }
+
+            return prepared.Select(it => it.Name).ToList();
         }
 
         public IEnumerable<string> CreateMany(IEnumerable<CreateIndexModel<TDocument>> models, CancellationToken cancellationToken = default)
@@ -80,12 +114,7 @@ namespace BrandUp.MongoDB.Testing
         }
         public IEnumerable<string> CreateMany(IClientSessionHandle session, IEnumerable<CreateIndexModel<TDocument>> models, CreateManyIndexesOptions options, CancellationToken cancellationToken = default)
         {
-            var names = new List<string>();
-
-            foreach (var model in models)
-                names.Add(Insert(model));
-
-            return names;
+            return Create(models);
         }
 
         public Task<IEnumerable<string>> CreateManyAsync(IEnumerable<CreateIndexModel<TDocument>> models, CancellationToken cancellationToken = default)
@@ -119,7 +148,7 @@ namespace BrandUp.MongoDB.Testing
         }
         public string CreateOne(IClientSessionHandle session, CreateIndexModel<TDocument> model, CreateOneIndexOptions? options = null, CancellationToken cancellationToken = default)
         {
-            return Insert(model);
+            return Create([model])[0];
         }
 
         public Task<string> CreateOneAsync(CreateIndexModel<TDocument> model, CreateOneIndexOptions? options = null, CancellationToken cancellationToken = default)
@@ -192,10 +221,10 @@ namespace BrandUp.MongoDB.Testing
             ArgumentNullException.ThrowIfNull(name);
 
             if (name == "_id_")
-                throw new InvalidOperationException("Cannot drop the _id index.");
+                throw DriverExceptionFactory.CreateCommandException(InvalidOptionsCode, "cannot drop _id index", "dropIndexes");
 
-            if (!indexes.Remove(name.ToLower()))
-                throw new InvalidOperationException($"Index \"{name}\" does not exist.");
+            // The driver suppresses IndexNotFound, so dropping a missing index is a no-op.
+            indexes.Remove(name.ToLower());
         }
 
         public Task DropOneAsync(string name, CancellationToken cancellationToken = default)

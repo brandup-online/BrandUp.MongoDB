@@ -17,7 +17,6 @@ namespace BrandUp.MongoDB.Testing
         readonly FakeMongoDatabase database;
         readonly List<BsonDocument> docs = new List<BsonDocument>();
         readonly Dictionary<BsonValue, int> docIds = new Dictionary<BsonValue, int>();
-        readonly List<TDocument> docObjects = new List<TDocument>();
         readonly FakeMongoIndexManager<TDocument> indexManager;
         readonly FakeMongoSearchIndexManager searchIndexManager = new();
 
@@ -40,17 +39,20 @@ namespace BrandUp.MongoDB.Testing
 
         public IQueryable<TDocument> GetDocuemntsQueryable()
         {
-            return docObjects.AsQueryable();
+            return docs.Select(DeserializeDocument).ToList().AsQueryable();
         }
 
         #region Helpers
 
         RenderArgs<TDocument> RenderArgs => new RenderArgs<TDocument>(DocumentSerializer, Settings.SerializerRegistry);
+        /// <summary>Projections of find and findAndModify render in find form, letting the driver finish them client side.</summary>
+        RenderArgs<TDocument> FindRenderArgs => new RenderArgs<TDocument>(DocumentSerializer, Settings.SerializerRegistry, renderForFind: true);
 
         /// <summary>
-        /// Resolves a filter to the indices of matching documents (in insertion order).
-        /// Expression filters are compiled and evaluated against the CLR objects; any other
-        /// filter is rendered to BSON and evaluated by the matcher.
+        /// Resolves a filter to the indices of matching documents (in insertion order). Every filter is rendered
+        /// to BSON and evaluated against the stored documents, as the server does. An expression filter the driver
+        /// cannot render, or one rendering to an operator the matcher lacks, falls back to the compiled predicate
+        /// over fresh copies of the stored documents.
         /// </summary>
         List<int> FindMatchingIndices(FilterDefinition<TDocument> filter)
         {
@@ -58,17 +60,52 @@ namespace BrandUp.MongoDB.Testing
 
             if (filter is ExpressionFilterDefinition<TDocument> expressionFilter)
             {
+                BsonDocument? rendered = null;
+                try
+                {
+                    rendered = filter.Render(RenderArgs);
+                }
+                catch (NotSupportedException)
+                {
+                }
+
+                if (rendered != null)
+                {
+                    try
+                    {
+                        return MatchRendered(rendered);
+                    }
+                    catch (NotSupportedException)
+                    {
+                    }
+                }
+
                 var predicate = expressionFilter.Expression.Compile();
                 var matched = new List<int>();
-                for (var i = 0; i < docObjects.Count; i++)
+                for (var i = 0; i < docs.Count; i++)
                 {
-                    if (predicate(docObjects[i]))
+                    bool isMatch;
+                    try
+                    {
+                        isMatch = predicate(DeserializeDocument(docs[i]));
+                    }
+                    catch (Exception exception) when (exception is NullReferenceException or InvalidOperationException)
+                    {
+                        // A missing nested member or an empty Nullable never matches on a server.
+                        isMatch = false;
+                    }
+
+                    if (isMatch)
                         matched.Add(i);
                 }
                 return matched;
             }
 
-            var filterDoc = filter.Render(RenderArgs);
+            return MatchRendered(filter.Render(RenderArgs));
+        }
+
+        List<int> MatchRendered(BsonDocument filterDoc)
+        {
             if (filterDoc.ElementCount == 0)
                 return Enumerable.Range(0, docs.Count).ToList();
 
@@ -107,9 +144,37 @@ namespace BrandUp.MongoDB.Testing
 
         TDocument DeserializeDocument(BsonDocument document)
         {
+            return DeserializeWith(DocumentSerializer, document);
+        }
+
+        static T DeserializeWith<T>(IBsonSerializer<T> serializer, BsonDocument document)
+        {
             using var bsonReader = new BsonDocumentReader(document);
             var context = BsonDeserializationContext.CreateRoot(bsonReader);
-            return DocumentSerializer.Deserialize(context);
+            return serializer.Deserialize(context);
+        }
+
+        /// <summary>
+        /// Builds the materializer of query results: the projection is rendered and validated once per call, before
+        /// anything is written, and every stored document becomes a fresh copy the way the server returns it.
+        /// Without a projection the result type is read with its own serializer, as the driver does.
+        /// </summary>
+        /// <param name="projection">The projection, or null for the whole document.</param>
+        /// <param name="commandName">The command reported by projection errors (find or findAndModify).</param>
+        Func<BsonDocument, TProjection> CreateProjector<TProjection>(ProjectionDefinition<TDocument, TProjection>? projection, string commandName)
+        {
+            if (projection == null)
+            {
+                var serializer = DocumentSerializer as IBsonSerializer<TProjection> ?? Settings.SerializerRegistry.GetSerializer<TProjection>();
+                return document => DeserializeWith(serializer, document);
+            }
+
+            var rendered = projection.Render(FindRenderArgs);
+            if (rendered.Document == null)
+                return document => DeserializeWith(rendered.ProjectionSerializer, document);
+
+            var compiled = BsonProjection.Compile(rendered.Document, commandName);
+            return document => DeserializeWith(rendered.ProjectionSerializer, compiled.Apply(document));
         }
 
         void RecordUndo(IClientSessionHandle? session, Action undo)
@@ -124,7 +189,6 @@ namespace BrandUp.MongoDB.Testing
                 return;
 
             docs.RemoveAt(index);
-            docObjects.RemoveAt(index);
             ReindexIds();
         }
 
@@ -135,26 +199,68 @@ namespace BrandUp.MongoDB.Testing
                 docIds.Add(GetDocumentIdValue(docs[i]), i);
         }
 
-        void EnsureUniqueIndexes(BsonDocument candidate, int? selfIndex)
+        /// <summary>Index keys of a document; a key spanning parallel arrays fails the way the running operation does.</summary>
+        static List<BsonValue[]> ExtractIndexKeys(FakeIndexDescriptor index, BsonDocument document, bool indexBuild)
         {
-            foreach (var index in indexManager.UniqueIndexes)
+            try
+            {
+                return index.ExtractKeys(document);
+            }
+            catch (ParallelArraysException exception)
+            {
+                throw indexBuild
+                    ? DriverExceptionFactory.CreateCommandException(ParallelArraysException.Code, exception.Message, "createIndexes")
+                    : DriverExceptionFactory.CreateWriteErrorException(exception.Message, ParallelArraysException.Code);
+            }
+        }
+
+        /// <summary>Keys of every stored document the index covers, except the one at <paramref name="skipIndex"/>.</summary>
+        IEnumerable<List<BsonValue[]>> IndexedKeys(FakeIndexDescriptor index, int? skipIndex, bool indexBuild)
+        {
+            for (var i = 0; i < docs.Count; i++)
+            {
+                if (i != skipIndex && index.Participates(docs[i]))
+                    yield return ExtractIndexKeys(index, docs[i], indexBuild);
+            }
+        }
+
+        /// <summary>Checks a document about to be stored (at <paramref name="selfIndex"/> when it replaces one) against every index.</summary>
+        void EnsureIndexConstraints(BsonDocument candidate, int? selfIndex)
+        {
+            foreach (var index in indexManager.Indexes)
             {
                 if (!index.Participates(candidate))
                     continue;
 
-                var key = index.ExtractKey(candidate);
-                for (var i = 0; i < docs.Count; i++)
+                var keys = ExtractIndexKeys(index, candidate, indexBuild: false);
+                if (!index.Unique)
+                    continue;
+
+                foreach (var otherKeys in IndexedKeys(index, selfIndex, indexBuild: false))
                 {
-                    if (i == selfIndex)
-                        continue;
-
-                    var other = docs[i];
-                    if (!index.Participates(other))
-                        continue;
-
-                    if (index.KeysEqual(key, index.ExtractKey(other)))
-                        throw DriverExceptionFactory.CreateDuplicateKeyException(CollectionNamespace, index.Name, new BsonArray(key));
+                    var shared = index.FindSharedKey(keys, otherKeys);
+                    if (shared != null)
+                        throw DriverExceptionFactory.CreateDuplicateKeyException(CollectionNamespace, index.Name, new BsonArray(shared));
                 }
+            }
+        }
+
+        /// <summary>Fails the way an index build does when the stored documents cannot be indexed.</summary>
+        internal void EnsureIndexBuildable(FakeIndexDescriptor index)
+        {
+            var seen = new List<List<BsonValue[]>>();
+            foreach (var keys in IndexedKeys(index, skipIndex: null, indexBuild: true))
+            {
+                if (!index.Unique)
+                    continue;
+
+                foreach (var previous in seen)
+                {
+                    var shared = index.FindSharedKey(keys, previous);
+                    if (shared != null)
+                        throw DriverExceptionFactory.CreateIndexBuildDuplicateKeyException(CollectionNamespace, index.Name, new BsonArray(shared));
+                }
+                seen.Add(keys);
             }
         }
 
@@ -169,12 +275,11 @@ namespace BrandUp.MongoDB.Testing
             if (docIds.ContainsKey(id))
                 throw DriverExceptionFactory.CreateDuplicateKeyException(CollectionNamespace, "_id_", id);
 
-            EnsureUniqueIndexes(bsonDocument, null);
+            EnsureIndexConstraints(bsonDocument, null);
 
             var index = docs.Count;
             docIds.Add(id, index);
             docs.Add(bsonDocument);
-            docObjects.Add(document);
 
             RecordUndo(session, () => RemoveById(id));
 
@@ -241,9 +346,13 @@ namespace BrandUp.MongoDB.Testing
             {
                 BsonUpdateEngine.Apply(updateDoc, target, insertMode);
             }
+            catch (BsonUpdateException exception)
+            {
+                throw DriverExceptionFactory.CreateWriteErrorException(exception.Message, exception.Code);
+            }
             catch (InvalidOperationException exception)
             {
-                throw DriverExceptionFactory.CreateUpdateErrorException(exception.Message);
+                throw DriverExceptionFactory.CreateWriteErrorException(exception.Message);
             }
         }
 
@@ -300,41 +409,20 @@ namespace BrandUp.MongoDB.Testing
             var updatedDoc = doc.DeepClone().AsBsonDocument;
             ApplyUpdateEngine(updateDoc, updatedDoc, insertMode: false);
 
+            if (!updatedDoc.TryGetValue("_id", out var updatedId) || !updatedId.Equals(docId))
+                throw DriverExceptionFactory.CreateImmutableIdException();
+
             if (updatedDoc.Equals(doc))
                 return false;
 
-            var updatedId = GetDocumentIdValue(updatedDoc);
-            if (updatedId != docId && docIds.ContainsKey(updatedId))
-                throw DriverExceptionFactory.CreateDuplicateKeyException(CollectionNamespace, "_id_", updatedId);
-
-            EnsureUniqueIndexes(updatedDoc, docIndex);
-
-            var updatedObject = DeserializeDocument(updatedDoc);
-
-            if (updatedId != docId)
-            {
-                if (!docIds.Remove(docId))
-                    throw new InvalidOperationException();
-                docIds.Add(updatedId, docIndex);
-            }
-
-            var previousObject = docObjects[docIndex];
+            EnsureIndexConstraints(updatedDoc, docIndex);
 
             docs[docIndex] = updatedDoc;
-            docObjects[docIndex] = updatedObject;
 
             RecordUndo(session, () =>
             {
-                if (!docIds.TryGetValue(updatedId, out var currentIndex))
-                    return;
-
-                docs[currentIndex] = doc;
-                docObjects[currentIndex] = previousObject;
-                if (updatedId != docId)
-                {
-                    docIds.Remove(updatedId);
-                    docIds[docId] = currentIndex;
-                }
+                if (docIds.TryGetValue(docId, out var currentIndex))
+                    docs[currentIndex] = doc;
             });
 
             return true;
@@ -354,7 +442,7 @@ namespace BrandUp.MongoDB.Testing
 
         DeleteResult DeleteDocuments(IClientSessionHandle? session, List<int> indices)
         {
-            var removed = new List<(BsonValue Id, BsonDocument Doc, TDocument Obj)>();
+            var removed = new List<(BsonValue Id, BsonDocument Doc)>();
 
             foreach (var docIndex in indices.OrderByDescending(it => it))
             {
@@ -363,9 +451,8 @@ namespace BrandUp.MongoDB.Testing
 
                 if (!docIds.Remove(docId))
                     throw new InvalidOperationException();
-                removed.Add((docId, doc, docObjects[docIndex]));
+                removed.Add((docId, doc));
                 docs.RemoveAt(docIndex);
-                docObjects.RemoveAt(docIndex);
             }
 
             ReindexIds();
@@ -374,14 +461,13 @@ namespace BrandUp.MongoDB.Testing
             {
                 RecordUndo(session, () =>
                 {
-                    foreach (var (id, doc, obj) in removed)
+                    foreach (var (id, doc) in removed)
                     {
                         if (docIds.ContainsKey(id))
                             continue;
 
                         docIds.Add(id, docs.Count);
                         docs.Add(doc);
-                        docObjects.Add(obj);
                     }
                 });
             }
@@ -394,11 +480,6 @@ namespace BrandUp.MongoDB.Testing
             if (!document.TryGetValue("_id", out BsonValue idValue))
                 throw new InvalidOperationException("Not found id value in bson document.");
             return idValue;
-        }
-
-        static TProjection AsProjection<TProjection>(TDocument document)
-        {
-            return (TProjection)(object)document!;
         }
 
         static TField DeserializeValue<TField>(IBsonSerializer<TField> serializer, BsonValue value)
@@ -524,7 +605,7 @@ namespace BrandUp.MongoDB.Testing
                             }
                         case ReplaceOneModel<TDocument> replace:
                             {
-                                var result = ReplaceOneInternal(session, replace.Filter, replace.Replacement, replace.IsUpsert, replace.Collation);
+                                var result = ReplaceOneInternal(session, replace.Filter, replace.Replacement, replace.IsUpsert, replace.Collation, replace.Sort);
                                 if (result.IsAcknowledged)
                                 {
                                     matchedCount += result.MatchedCount;
@@ -756,7 +837,8 @@ namespace BrandUp.MongoDB.Testing
             if (options?.Limit != null)
                 selected = selected.Take(options.Limit.Value);
 
-            var results = selected.Select(i => docObjects[i]).OfType<TProjection>().ToList();
+            var project = CreateProjector(options?.Projection, "find");
+            var results = selected.Select(i => project(docs[i])).ToList();
             return new FakeAsyncCursor<TProjection>(results);
         }
         public Task<IAsyncCursor<TProjection>> FindAsync<TProjection>(FilterDefinition<TDocument> filter, FindOptions<TDocument, TProjection>? options = null, CancellationToken cancellationToken = default)
@@ -779,6 +861,7 @@ namespace BrandUp.MongoDB.Testing
         public TProjection FindOneAndDelete<TProjection>(IClientSessionHandle session, FilterDefinition<TDocument> filter, FindOneAndDeleteOptions<TDocument, TProjection>? options = null, CancellationToken cancellationToken = default)
         {
             EnsureNoCollation(options?.Collation);
+            var project = CreateProjector(options?.Projection, "findAndModify");
 
             var indices = FindMatchingIndices(filter);
             if (indices.Count == 0)
@@ -787,9 +870,9 @@ namespace BrandUp.MongoDB.Testing
             SortIndices(indices, options?.Sort);
             var docIndex = indices[0];
 
-            var document = docObjects[docIndex];
+            var document = docs[docIndex];
             DeleteDocuments(session, [docIndex]);
-            return AsProjection<TProjection>(document);
+            return project(document);
         }
 
         public Task<TProjection> FindOneAndDeleteAsync<TProjection>(FilterDefinition<TDocument> filter, FindOneAndDeleteOptions<TDocument, TProjection>? options = null, CancellationToken cancellationToken = default)
@@ -812,6 +895,7 @@ namespace BrandUp.MongoDB.Testing
         public TProjection FindOneAndReplace<TProjection>(IClientSessionHandle session, FilterDefinition<TDocument> filter, TDocument replacement, FindOneAndReplaceOptions<TDocument, TProjection>? options = null, CancellationToken cancellationToken = default)
         {
             EnsureNoCollation(options?.Collation);
+            var project = CreateProjector(options?.Projection, "findAndModify");
 
             var indices = FindMatchingIndices(filter);
             var returnDocument = options?.ReturnDocument ?? ReturnDocument.Before;
@@ -822,8 +906,8 @@ namespace BrandUp.MongoDB.Testing
                 {
                     if (options?.IsUpsert == true)
                     {
-                        InsertDocument(session, replacement);
-                        return returnDocument == ReturnDocument.After ? AsProjection<TProjection>(replacement) : default!;
+                        var insertedId = InsertDocument(session, replacement);
+                        return returnDocument == ReturnDocument.After ? project(docs[docIds[insertedId]]) : default!;
                     }
 
                     return default!;
@@ -832,12 +916,10 @@ namespace BrandUp.MongoDB.Testing
                 SortIndices(indices, options?.Sort);
                 var docIndex = indices[0];
 
-                var before = docObjects[docIndex];
+                var before = docs[docIndex];
                 ReplaceDocumentAt(session, docIndex, replacement);
 
-                return returnDocument == ReturnDocument.After
-                    ? AsProjection<TProjection>(replacement)
-                    : AsProjection<TProjection>(before);
+                return project(returnDocument == ReturnDocument.After ? docs[docIndex] : before);
             }
             catch (MongoWriteException writeException) when (writeException.WriteError != null)
             {
@@ -868,6 +950,7 @@ namespace BrandUp.MongoDB.Testing
 
             EnsureNoArrayFilters(options?.ArrayFilters);
             EnsureNoCollation(options?.Collation);
+            var project = CreateProjector(options?.Projection, "findAndModify");
 
             var renderedUpdate = update.Render(RenderArgs);
             if (renderedUpdate is not BsonDocument updateDoc)
@@ -884,8 +967,8 @@ namespace BrandUp.MongoDB.Testing
                     {
                         var seed = BsonUpdateEngine.BuildUpsertSeed(RenderFilterForUpsert(filter));
                         ApplyUpdateEngine(updateDoc, seed, insertMode: true);
-                        UpsertInsert(session, seed, out var inserted);
-                        return returnDocument == ReturnDocument.After ? AsProjection<TProjection>(inserted) : default!;
+                        var insertedId = UpsertInsert(session, seed, out _);
+                        return returnDocument == ReturnDocument.After ? project(docs[docIds[insertedId]]) : default!;
                     }
 
                     return default!;
@@ -894,13 +977,10 @@ namespace BrandUp.MongoDB.Testing
                 SortIndices(indices, options?.Sort);
                 var docIndex = indices[0];
 
-                var before = docObjects[docIndex];
+                var before = docs[docIndex];
                 UpdateDocumentAt(session, docIndex, updateDoc);
-                var after = docObjects[docIndex];
 
-                return returnDocument == ReturnDocument.After
-                    ? AsProjection<TProjection>(after)
-                    : AsProjection<TProjection>(before);
+                return project(returnDocument == ReturnDocument.After ? docs[docIndex] : before);
             }
             catch (MongoWriteException writeException) when (writeException.WriteError != null)
             {
@@ -1016,7 +1096,7 @@ namespace BrandUp.MongoDB.Testing
         }
         public ReplaceOneResult ReplaceOne(IClientSessionHandle session, FilterDefinition<TDocument> filter, TDocument replacement, UpdateOptions? options = null, CancellationToken cancellationToken = default)
         {
-            return ReplaceOneInternal(session, filter, replacement, options?.IsUpsert ?? false, options?.Collation);
+            return ReplaceOneInternal(session, filter, replacement, options?.IsUpsert ?? false, options?.Collation, (options as UpdateOptions<TDocument>)?.Sort);
         }
         public Task<ReplaceOneResult> ReplaceOneAsync(FilterDefinition<TDocument> filter, TDocument replacement, UpdateOptions? options = null, CancellationToken cancellationToken = default)
         {
@@ -1033,7 +1113,7 @@ namespace BrandUp.MongoDB.Testing
         }
         public ReplaceOneResult ReplaceOne(IClientSessionHandle session, FilterDefinition<TDocument> filter, TDocument replacement, ReplaceOptions? options = null, CancellationToken cancellationToken = default)
         {
-            return ReplaceOneInternal(session, filter, replacement, options?.IsUpsert ?? false, options?.Collation);
+            return ReplaceOneInternal(session, filter, replacement, options?.IsUpsert ?? false, options?.Collation, (options as ReplaceOptions<TDocument>)?.Sort);
         }
         public Task<ReplaceOneResult> ReplaceOneAsync(FilterDefinition<TDocument> filter, TDocument replacement, ReplaceOptions? options = null, CancellationToken cancellationToken = default)
         {
@@ -1044,7 +1124,7 @@ namespace BrandUp.MongoDB.Testing
             return Task.FromResult(ReplaceOne(session, filter, replacement, options, cancellationToken));
         }
 
-        ReplaceOneResult ReplaceOneInternal(IClientSessionHandle? session, FilterDefinition<TDocument> filter, TDocument replacement, bool isUpsert, Collation? collation = null)
+        ReplaceOneResult ReplaceOneInternal(IClientSessionHandle? session, FilterDefinition<TDocument> filter, TDocument replacement, bool isUpsert, Collation? collation = null, SortDefinition<TDocument>? sort = null)
         {
             ArgumentNullException.ThrowIfNull(replacement);
             EnsureNoCollation(collation);
@@ -1061,6 +1141,7 @@ namespace BrandUp.MongoDB.Testing
                 return new ReplaceOneResult.Acknowledged(0, 0, null);
             }
 
+            SortIndices(indices, sort);
             var docIndex = indices[0];
             var modified = ReplaceDocumentAt(session, docIndex, replacement);
 
@@ -1082,24 +1163,18 @@ namespace BrandUp.MongoDB.Testing
             if (replacementId != currentId)
                 throw DriverExceptionFactory.CreateImmutableIdException();
 
-            EnsureUniqueIndexes(replacementDoc, docIndex);
+            EnsureIndexConstraints(replacementDoc, docIndex);
 
             var modified = !replacementDoc.Equals(currentDoc);
 
-            var previousObject = docObjects[docIndex];
-
             docs[docIndex] = replacementDoc;
-            docObjects[docIndex] = replacement;
 
             if (modified)
             {
                 RecordUndo(session, () =>
                 {
-                    if (!docIds.TryGetValue(currentId, out var currentIndex))
-                        return;
-
-                    docs[currentIndex] = currentDoc;
-                    docObjects[currentIndex] = previousObject;
+                    if (docIds.TryGetValue(currentId, out var currentIndex))
+                        docs[currentIndex] = currentDoc;
                 });
             }
 
@@ -1137,7 +1212,7 @@ namespace BrandUp.MongoDB.Testing
         }
         public UpdateResult UpdateOne(IClientSessionHandle session, FilterDefinition<TDocument> filter, UpdateDefinition<TDocument> update, UpdateOptions? options = null, CancellationToken cancellationToken = default)
         {
-            return ApplyUpdate(session, filter, update, options, updateManyDocuments: false);
+            return ApplyUpdate(session, filter, update, options, updateManyDocuments: false, (options as UpdateOptions<TDocument>)?.Sort);
         }
         public Task<UpdateResult> UpdateOneAsync(FilterDefinition<TDocument> filter, UpdateDefinition<TDocument> update, UpdateOptions? options = null, CancellationToken cancellationToken = default)
         {

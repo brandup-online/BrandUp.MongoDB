@@ -26,6 +26,17 @@ namespace BrandUp.MongoDB.Testing.EphemeralMongo.Tests.Contract
         public ContractProfile? Profile { get; set; }
     }
 
+    /// <summary>A narrower read model of <see cref="ContractDocument"/>, read without a projection.</summary>
+    [BsonIgnoreExtraElements]
+    public class ContractSummary
+    {
+        [BsonId]
+        [BsonGuidRepresentation(GuidRepresentation.Standard)]
+        public Guid Id { get; set; }
+        public string Name { get; set; } = null!;
+        public int Counter { get; set; }
+    }
+
     public class ContractProfile
     {
         public string City { get; set; } = null!;

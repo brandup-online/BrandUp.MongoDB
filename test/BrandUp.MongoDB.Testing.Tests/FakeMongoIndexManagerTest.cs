@@ -51,7 +51,7 @@ namespace BrandUp.MongoDB.Testing.Tests
         [Fact]
         public void DropOne_IdIndex_Throws()
         {
-            Assert.Throws<InvalidOperationException>(() =>
+            Assert.Throws<MongoCommandException>(() =>
                 collection.Indexes.DropOne("_id_", TestContext.Current.CancellationToken));
         }
 
@@ -110,10 +110,11 @@ namespace BrandUp.MongoDB.Testing.Tests
         }
 
         [Fact]
-        public void DropOne_Missing_Throws()
+        public void DropOne_Missing_IsNoOp()
         {
-            Assert.Throws<InvalidOperationException>(() =>
-                collection.Indexes.DropOne("missing", TestContext.Current.CancellationToken));
+            collection.Indexes.DropOne("missing", TestContext.Current.CancellationToken);
+
+            Assert.Single(collection.Indexes.List(TestContext.Current.CancellationToken).ToList(TestContext.Current.CancellationToken));
         }
 
         [Fact]
@@ -137,7 +138,7 @@ namespace BrandUp.MongoDB.Testing.Tests
                 Builders<Document>.IndexKeys.Ascending(it => it.Name),
                 new CreateIndexOptions { Name = "idx" }), cancellationToken: TestContext.Current.CancellationToken);
 
-            Assert.Throws<InvalidOperationException>(() =>
+            Assert.Throws<MongoCommandException>(() =>
                 collection.Indexes.CreateOne(new CreateIndexModel<Document>(
                     Builders<Document>.IndexKeys.Ascending(it => it.Header),
                     new CreateIndexOptions { Name = "idx" }), cancellationToken: TestContext.Current.CancellationToken));

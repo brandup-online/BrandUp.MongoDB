@@ -45,20 +45,27 @@ namespace BrandUp.MongoDB.Testing.Internals
             return CreateWriteException(ServerErrorCategory.Uncategorized, 66, "After applying the update, the (immutable) field '_id' was found to have been altered.");
         }
 
-        public static MongoWriteException CreateUpdateErrorException(string message)
+        /// <summary>Write error with the given server code; 28 (PathNotViable) is the closest match for update-path failures.</summary>
+        public static MongoWriteException CreateWriteErrorException(string message, int code = 28)
         {
-            // Server error code 28 (PathNotViable) is the closest match for update-path failures.
-            return CreateWriteException(ServerErrorCategory.Uncategorized, 28, message);
+            return CreateWriteException(ServerErrorCategory.Uncategorized, code, message);
         }
 
         /// <summary>
         /// findAndModify surfaces write failures as command errors, not write errors —
         /// consumers catch MongoCommandException (with Code 11000 for duplicates) there.
         /// </summary>
-        public static MongoCommandException CreateCommandException(int code, string message)
+        public static MongoCommandException CreateCommandException(int code, string message, string commandName = "findAndModify")
         {
             var result = new BsonDocument { { "ok", 0 }, { "code", code }, { "errmsg", message } };
-            return new MongoCommandException(connectionId, message, new BsonDocument("findAndModify", 1), result);
+            return new MongoCommandException(connectionId, message, new BsonDocument(commandName, 1), result);
+        }
+
+        /// <summary>A unique index build over existing duplicates fails as a createIndexes command error.</summary>
+        public static MongoCommandException CreateIndexBuildDuplicateKeyException(CollectionNamespace collectionNamespace, string indexName, BsonValue keyValue)
+        {
+            var message = $"Index build failed: E11000 duplicate key error collection: {collectionNamespace} index: {indexName} dup key: {keyValue}";
+            return CreateCommandException(DuplicateKeyCode, message, "createIndexes");
         }
 
         static MongoWriteException CreateWriteException(ServerErrorCategory category, int code, string message)

@@ -1037,5 +1037,445 @@ namespace BrandUp.MongoDB.Testing.EphemeralMongo.Tests.Contract
         }
 
         #endregion
+
+        #region Server parity
+
+        IMongoCollection<BsonDocument> NewRawCollection()
+        {
+            return GetClientOrSkip().GetDatabase("ContractTests").GetCollection<BsonDocument>("r" + Guid.NewGuid().ToString("N"));
+        }
+
+        [Fact]
+        public void Update_ChangingId_ThrowsImmutableField()
+        {
+            var collection = NewCollection();
+            var doc = new ContractDocument { Id = Guid.NewGuid(), Name = "a" };
+            collection.InsertOne(doc, cancellationToken: CT);
+
+            var exception = Assert.Throws<MongoWriteException>(() =>
+                collection.UpdateOne(it => it.Id == doc.Id, Builders<ContractDocument>.Update.Set(it => it.Id, Guid.NewGuid()), cancellationToken: CT));
+
+            Assert.Equal(66, exception.WriteError.Code);
+        }
+
+        [Fact]
+        public void Update_SettingSameId_IsAllowed()
+        {
+            var collection = NewCollection();
+            var doc = new ContractDocument { Id = Guid.NewGuid(), Name = "a" };
+            collection.InsertOne(doc, cancellationToken: CT);
+
+            var result = collection.UpdateOne(it => it.Id == doc.Id,
+                Builders<ContractDocument>.Update.Set(it => it.Id, doc.Id).Set(it => it.Name, "b"), cancellationToken: CT);
+
+            Assert.Equal(1, result.ModifiedCount);
+            Assert.Equal(["b"], Find(collection, Builders<ContractDocument>.Filter.Empty).Select(it => it.Name));
+        }
+
+        [Fact]
+        public void UniqueIndex_PathThroughArray_ElementWithoutFieldIndexesNull()
+        {
+            var collection = NewRawCollection();
+            collection.Indexes.CreateOne(new CreateIndexModel<BsonDocument>(
+                Builders<BsonDocument>.IndexKeys.Ascending("items.code"), new CreateIndexOptions { Unique = true }), cancellationToken: CT);
+
+            collection.InsertOne(new BsonDocument { { "_id", 1 }, { "items", new BsonArray { new BsonDocument("code", "a"), new BsonDocument() } } }, cancellationToken: CT);
+
+            var exception = Assert.Throws<MongoWriteException>(() =>
+                collection.InsertOne(new BsonDocument { { "_id", 2 }, { "items", new BsonArray { new BsonDocument() } } }, cancellationToken: CT));
+            Assert.Equal(ServerErrorCategory.DuplicateKey, exception.WriteError.Category);
+        }
+
+        [Fact]
+        public void CompoundIndex_ParallelArrays_Throws171()
+        {
+            var collection = NewRawCollection();
+            collection.Indexes.CreateOne(new CreateIndexModel<BsonDocument>(
+                Builders<BsonDocument>.IndexKeys.Ascending("a").Ascending("b")), cancellationToken: CT);
+
+            collection.InsertOne(new BsonDocument { { "_id", 1 }, { "a", new BsonArray { 1, 2 } }, { "b", 1 } }, cancellationToken: CT);
+
+            var exception = Assert.Throws<MongoWriteException>(() =>
+                collection.InsertOne(new BsonDocument { { "_id", 2 }, { "a", new BsonArray { 1, 2 } }, { "b", new BsonArray { 3, 4 } } }, cancellationToken: CT));
+            Assert.Equal(171, exception.WriteError.Code);
+        }
+
+        [Fact]
+        public void CompoundIndex_FieldsOfSameArray_IsAllowed()
+        {
+            var collection = NewRawCollection();
+            collection.Indexes.CreateOne(new CreateIndexModel<BsonDocument>(
+                Builders<BsonDocument>.IndexKeys.Ascending("items.sku").Ascending("items.qty")), cancellationToken: CT);
+
+            collection.InsertOne(new BsonDocument
+            {
+                { "_id", 1 },
+                { "items", new BsonArray { new BsonDocument { { "sku", "a" }, { "qty", 1 } }, new BsonDocument { { "sku", "b" }, { "qty", 2 } } } }
+            }, cancellationToken: CT);
+
+            Assert.Equal(1, collection.CountDocuments(Builders<BsonDocument>.Filter.Empty, cancellationToken: CT));
+        }
+
+        [Fact]
+        public void UniqueIndex_FieldsOfSameArray_PairValuesByElement()
+        {
+            var collection = NewRawCollection();
+            collection.Indexes.CreateOne(new CreateIndexModel<BsonDocument>(
+                Builders<BsonDocument>.IndexKeys.Ascending("items.sku").Ascending("items.qty"), new CreateIndexOptions { Unique = true }), cancellationToken: CT);
+
+            collection.InsertOne(new BsonDocument
+            {
+                { "_id", 1 },
+                { "items", new BsonArray { new BsonDocument { { "sku", "A" }, { "qty", 1 } }, new BsonDocument { { "sku", "B" }, { "qty", 2 } } } }
+            }, cancellationToken: CT);
+            collection.InsertOne(new BsonDocument { { "_id", 2 }, { "items", new BsonArray { new BsonDocument { { "sku", "A" }, { "qty", 2 } } } } }, cancellationToken: CT);
+
+            var exception = Assert.Throws<MongoWriteException>(() =>
+                collection.InsertOne(new BsonDocument { { "_id", 3 }, { "items", new BsonArray { new BsonDocument { { "sku", "B" }, { "qty", 2 } } } } }, cancellationToken: CT));
+            Assert.Equal(ServerErrorCategory.DuplicateKey, exception.WriteError.Category);
+        }
+
+        [Fact]
+        public void Index_SameNameDifferentKeys_Throws86()
+        {
+            var collection = NewCollection();
+            collection.Indexes.CreateOne(new CreateIndexModel<ContractDocument>(
+                Builders<ContractDocument>.IndexKeys.Ascending(it => it.Name), new CreateIndexOptions { Name = "idx" }), cancellationToken: CT);
+
+            var exception = Assert.Throws<MongoCommandException>(() => collection.Indexes.CreateOne(new CreateIndexModel<ContractDocument>(
+                Builders<ContractDocument>.IndexKeys.Ascending(it => it.Counter), new CreateIndexOptions { Name = "idx" }), cancellationToken: CT));
+            Assert.Equal(86, exception.Code);
+        }
+
+        [Fact]
+        public void Index_CreateManySameNameTwice_Throws()
+        {
+            var collection = NewCollection();
+            EnsureCreated(collection);
+
+            Assert.Throws<MongoCommandException>(() => collection.Indexes.CreateMany([
+                new CreateIndexModel<ContractDocument>(Builders<ContractDocument>.IndexKeys.Ascending(it => it.Limit), new CreateIndexOptions { Name = "twice" }),
+                new CreateIndexModel<ContractDocument>(Builders<ContractDocument>.IndexKeys.Ascending(it => it.Total), new CreateIndexOptions { Name = "twice" })
+            ], CT));
+        }
+
+        [Fact]
+        public void Index_DropIdIndex_Throws72()
+        {
+            var collection = NewCollection();
+            EnsureCreated(collection);
+
+            Assert.Equal(72, Assert.Throws<MongoCommandException>(() => collection.Indexes.DropOne("_id_", CT)).Code);
+        }
+
+        [Fact]
+        public void Index_DropMissing_IsNoOp()
+        {
+            var collection = NewCollection();
+            EnsureCreated(collection);
+
+            collection.Indexes.DropOne("missing", CT);
+
+            Assert.Single(collection.Indexes.List(CT).ToList(CT));
+        }
+
+        [Fact]
+        public void UniqueIndex_PositionalPath_IndexesThatElementOnly()
+        {
+            var collection = NewRawCollection();
+            collection.Indexes.CreateOne(new CreateIndexModel<BsonDocument>(
+                Builders<BsonDocument>.IndexKeys.Ascending("tags.0"), new CreateIndexOptions { Unique = true }), cancellationToken: CT);
+            collection.Indexes.CreateOne(new CreateIndexModel<BsonDocument>(
+                Builders<BsonDocument>.IndexKeys.Ascending("a.0").Ascending("b.0")), cancellationToken: CT);
+
+            collection.InsertOne(new BsonDocument { { "_id", 1 }, { "tags", new BsonArray { "x", "shared" } } }, cancellationToken: CT);
+            collection.InsertOne(new BsonDocument { { "_id", 2 }, { "tags", new BsonArray { "y", "shared" } } }, cancellationToken: CT);
+
+            var duplicate = Assert.Throws<MongoWriteException>(() =>
+                collection.InsertOne(new BsonDocument { { "_id", 3 }, { "tags", new BsonArray { "x" } } }, cancellationToken: CT));
+            Assert.Equal(ServerErrorCategory.DuplicateKey, duplicate.WriteError.Category);
+
+            // A positional path still runs through its array, so two of them are parallel arrays.
+            var parallel = Assert.Throws<MongoWriteException>(() =>
+                collection.InsertOne(new BsonDocument { { "_id", 4 }, { "a", new BsonArray { 1 } }, { "b", new BsonArray { 2 } } }, cancellationToken: CT));
+            Assert.Equal(171, parallel.WriteError.Code);
+        }
+
+        [Fact]
+        public void UniqueIndex_ArrayNestedInArray_IsNotDescended()
+        {
+            var collection = NewRawCollection();
+            collection.Indexes.CreateOne(new CreateIndexModel<BsonDocument>(
+                Builders<BsonDocument>.IndexKeys.Ascending("a.b"), new CreateIndexOptions { Unique = true }), cancellationToken: CT);
+
+            collection.InsertOne(new BsonDocument { { "_id", 1 }, { "a", new BsonArray { new BsonArray { new BsonDocument("b", 1) } } } }, cancellationToken: CT);
+            collection.InsertOne(new BsonDocument { { "_id", 2 }, { "a", new BsonArray { new BsonDocument("b", 1) } } }, cancellationToken: CT);
+
+            Assert.Equal(2, collection.CountDocuments(Builders<BsonDocument>.Filter.Empty, cancellationToken: CT));
+        }
+
+        [Fact]
+        public void CreateMany_FailingIndex_CreatesNone()
+        {
+            var collection = Seed(NewCollection());
+            collection.InsertOne(new ContractDocument { Id = Guid.NewGuid(), Name = "alpha" }, cancellationToken: CT);
+
+            Assert.Throws<MongoCommandException>(() => collection.Indexes.CreateMany([
+                new CreateIndexModel<ContractDocument>(Builders<ContractDocument>.IndexKeys.Ascending(it => it.Counter)),
+                new CreateIndexModel<ContractDocument>(Builders<ContractDocument>.IndexKeys.Ascending(it => it.Name), new CreateIndexOptions { Unique = true })
+            ], CT));
+
+            Assert.Equal(["_id_"], collection.Indexes.List(CT).ToList(CT).Select(it => it["name"].AsString));
+        }
+
+        [Fact]
+        public void UniqueIndex_Multikey_SharedElementConflicts()
+        {
+            var collection = NewCollection();
+            collection.Indexes.CreateOne(new CreateIndexModel<ContractDocument>(
+                Builders<ContractDocument>.IndexKeys.Ascending(it => it.Tags), new CreateIndexOptions { Unique = true }), cancellationToken: CT);
+
+            collection.InsertOne(new ContractDocument { Id = Guid.NewGuid(), Name = "a", Tags = ["x", "y"] }, cancellationToken: CT);
+            collection.InsertOne(new ContractDocument { Id = Guid.NewGuid(), Name = "c", Tags = ["z", "z"] }, cancellationToken: CT);
+
+            var exception = Assert.Throws<MongoWriteException>(() =>
+                collection.InsertOne(new ContractDocument { Id = Guid.NewGuid(), Name = "b", Tags = ["y", "w"] }, cancellationToken: CT));
+            Assert.Equal(ServerErrorCategory.DuplicateKey, exception.WriteError.Category);
+        }
+
+        [Fact]
+        public void UniqueIndex_BuiltOverDuplicates_Throws11000()
+        {
+            var collection = NewCollection();
+            collection.InsertOne(new ContractDocument { Id = Guid.NewGuid(), Name = "same" }, cancellationToken: CT);
+            collection.InsertOne(new ContractDocument { Id = Guid.NewGuid(), Name = "same" }, cancellationToken: CT);
+
+            var exception = Assert.Throws<MongoCommandException>(() => collection.Indexes.CreateOne(new CreateIndexModel<ContractDocument>(
+                Builders<ContractDocument>.IndexKeys.Ascending(it => it.Name), new CreateIndexOptions { Unique = true }), cancellationToken: CT));
+
+            Assert.Equal(11000, exception.Code);
+        }
+
+        [Fact]
+        public void Update_IncOnNull_ThrowsTypeMismatch()
+        {
+            var collection = NewRawCollection();
+            collection.InsertOne(new BsonDocument { { "_id", 1 }, { "v", BsonNull.Value } }, cancellationToken: CT);
+
+            var inc = Assert.Throws<MongoWriteException>(() =>
+                collection.UpdateOne(new BsonDocument("_id", 1), new BsonDocument("$inc", new BsonDocument("v", 1)), cancellationToken: CT));
+            Assert.Equal(14, inc.WriteError.Code);
+
+            var mul = Assert.Throws<MongoWriteException>(() =>
+                collection.UpdateOne(new BsonDocument("_id", 1), new BsonDocument("$mul", new BsonDocument("v", 2)), cancellationToken: CT));
+            Assert.Equal(14, mul.WriteError.Code);
+        }
+
+        [Fact]
+        public void Update_IncInt32Overflow_PromotesToInt64_Int64OverflowThrows()
+        {
+            var collection = NewRawCollection();
+            collection.InsertMany([
+                new BsonDocument { { "_id", 1 }, { "v", int.MaxValue } },
+                new BsonDocument { { "_id", 2 }, { "v", long.MaxValue } }
+            ], cancellationToken: CT);
+
+            collection.UpdateOne(new BsonDocument("_id", 1), new BsonDocument("$inc", new BsonDocument("v", 1)), cancellationToken: CT);
+            var promoted = collection.Find(new BsonDocument("_id", 1)).Single(CT)["v"];
+            Assert.Equal(BsonType.Int64, promoted.BsonType);
+            Assert.Equal((long)int.MaxValue + 1, promoted.AsInt64);
+
+            Assert.Throws<MongoWriteException>(() =>
+                collection.UpdateOne(new BsonDocument("_id", 2), new BsonDocument("$inc", new BsonDocument("v", 1)), cancellationToken: CT));
+        }
+
+        [Fact]
+        public void UpdateOne_And_ReplaceOne_HonourSort()
+        {
+            var collection = Seed(NewCollection());
+
+            collection.UpdateOne(it => it.Type == "a", Builders<ContractDocument>.Update.Set(it => it.Email, "picked@x.io"),
+                new UpdateOptions<ContractDocument> { Sort = Builders<ContractDocument>.Sort.Descending(it => it.Counter) }, CT);
+            Assert.Equal(["gamma"], Find(collection, Builders<ContractDocument>.Filter.Eq(it => it.Email, "picked@x.io")).Select(it => it.Name));
+
+            var gamma = Find(collection, Builders<ContractDocument>.Filter.Eq(it => it.Name, "gamma")).Single();
+            gamma.Limit = 99;
+            collection.ReplaceOne(it => it.Type == "a", gamma,
+                new ReplaceOptions<ContractDocument> { Sort = Builders<ContractDocument>.Sort.Descending(it => it.Counter) }, CT);
+            Assert.Equal(["gamma"], Find(collection, Builders<ContractDocument>.Filter.Eq(it => it.Limit, 99)).Select(it => it.Name));
+        }
+
+        [Fact]
+        public void ExpressionFilter_MissingNestedMember_DoesNotMatch()
+        {
+            var collection = Seed(NewCollection());
+
+            var matched = collection.Find(it => it.Profile!.City == "NY").ToList(CT);
+
+            Assert.Equal(["alpha"], matched.Select(it => it.Name));
+        }
+
+        [Fact]
+        public void Find_Projection()
+        {
+            var collection = Seed(NewCollection());
+
+            var names = collection.Find(it => it.Counter > 1).SortBy(it => it.Name).Project(it => new { it.Name, it.Counter }).ToList(CT);
+            Assert.Equal(["beta", "gamma"], names.Select(it => it.Name));
+            Assert.Equal([5, 10], names.Select(it => it.Counter));
+
+            var included = collection.Find(it => it.Name == "alpha")
+                .Project(Builders<ContractDocument>.Projection.Include(it => it.Counter).Include("Profile.City").Exclude(it => it.Id)).Single(CT);
+            Assert.Equal(new BsonDocument { { "Counter", 1 }, { "Profile", new BsonDocument("City", "NY") } }, included);
+
+            var excluded = collection.Find(it => it.Name == "alpha")
+                .Project(Builders<ContractDocument>.Projection.Exclude(it => it.Items).Exclude(it => it.Tags)).Single(CT);
+            Assert.False(excluded.Contains("Items"));
+            Assert.False(excluded.Contains("Tags"));
+            Assert.True(excluded.Contains("_id"));
+        }
+
+        [Fact]
+        public void Find_Projection_KeepsDocumentOrder_AndReadsNestedForm()
+        {
+            var collection = Seed(NewCollection());
+            var alpha = collection.Find(it => it.Name == "alpha");
+            var expected = new BsonDocument { { "Counter", 1 }, { "Profile", new BsonDocument("City", "NY") } };
+
+            Assert.Equal(expected, alpha.Project(Builders<ContractDocument>.Projection.Include("Profile.City").Include(it => it.Counter).Exclude(it => it.Id)).Single(CT));
+            Assert.Equal(expected, alpha.Project(new BsonDocument { { "Profile", new BsonDocument("City", 1) }, { "Counter", 1 }, { "_id", 0 } }).Single(CT));
+        }
+
+        [Fact]
+        public void Find_Projection_IdOnly()
+        {
+            var collection = Seed(NewCollection());
+
+            var rows = collection.Find(Builders<ContractDocument>.Filter.Empty).Project(Builders<ContractDocument>.Projection.Include(it => it.Id)).ToList(CT);
+
+            Assert.Equal(3, rows.Count);
+            Assert.All(rows, it => Assert.Equal(["_id"], it.Names));
+        }
+
+        [Fact]
+        public void Find_Projection_IdSubField()
+        {
+            var collection = NewRawCollection();
+            collection.InsertOne(new BsonDocument { { "_id", new BsonDocument { { "tenant", "t" }, { "n", 1 } } }, { "x", 1 } }, cancellationToken: CT);
+
+            var row = collection.Find(Builders<BsonDocument>.Filter.Empty).Project(new BsonDocument("_id.tenant", 1)).Single(CT);
+
+            Assert.Equal(new BsonDocument("_id", new BsonDocument("tenant", "t")), row);
+        }
+
+        [Fact]
+        public void Find_Projection_ComputedOverlappingIncluded_ThrowsPathCollision()
+        {
+            var collection = NewRawCollection();
+            collection.InsertOne(new BsonDocument { { "_id", 1 }, { "a", new BsonDocument("b", 1) }, { "x", 2 } }, cancellationToken: CT);
+            var find = collection.Find(Builders<BsonDocument>.Filter.Empty);
+
+            Assert.Equal(31249, Assert.Throws<MongoCommandException>(() => find.Project(new BsonDocument { { "a", 1 }, { "a.b", "$x" } }).ToList(CT)).Code);
+            Assert.Equal(31250, Assert.Throws<MongoCommandException>(() => find.Project(new BsonDocument { { "a.b", 1 }, { "a", "$x" } }).ToList(CT)).Code);
+        }
+
+        [Fact]
+        public void Find_Projection_EmptySubProjection_Throws()
+        {
+            var collection = NewRawCollection();
+            collection.InsertOne(new BsonDocument { { "_id", 1 }, { "a", 1 } }, cancellationToken: CT);
+
+            var exception = Assert.Throws<MongoCommandException>(() => collection.Find(Builders<BsonDocument>.Filter.Empty)
+                .Project(new BsonDocument("a", new BsonDocument())).ToList(CT));
+            Assert.Equal(51270, exception.Code);
+        }
+
+        [Fact]
+        public void Find_Projection_ComputedFromMissingField_IsOmitted()
+        {
+            var collection = NewRawCollection();
+            collection.InsertOne(new BsonDocument { { "_id", 1 }, { "present", 5 } }, cancellationToken: CT);
+
+            var row = collection.Find(Builders<BsonDocument>.Filter.Empty)
+                .Project(new BsonDocument { { "_id", 0 }, { "copy", "$present" }, { "gone", "$absent" } }).Single(CT);
+
+            Assert.Equal(new BsonDocument("copy", 5), row);
+        }
+
+        [Fact]
+        public void Find_WithoutProjection_ReadsResultTypeWithItsSerializer()
+        {
+            var collection = Seed(NewCollection());
+
+            var rows = collection.FindSync<ContractSummary>(Builders<ContractDocument>.Filter.Eq(it => it.Name, "beta"), null, CT).ToList(CT);
+
+            Assert.Equal(5, Assert.Single(rows).Counter);
+        }
+
+        [Fact]
+        public void FindOneAndX_InvalidProjection_WritesNothing()
+        {
+            var collection = Seed(NewCollection());
+            var invalid = Builders<ContractDocument>.Projection.Include(it => it.Counter).Exclude(it => it.Name);
+
+            var delete = Assert.Throws<MongoCommandException>(() => collection.FindOneAndDelete(it => it.Name == "alpha",
+                new FindOneAndDeleteOptions<ContractDocument, BsonDocument> { Projection = invalid }, CT));
+            Assert.Equal("findAndModify", delete.Command.GetElement(0).Name);
+
+            Assert.Throws<MongoCommandException>(() => collection.FindOneAndUpdate(it => it.Name == "alpha",
+                Builders<ContractDocument>.Update.Inc(it => it.Counter, 100),
+                new FindOneAndUpdateOptions<ContractDocument, BsonDocument> { Projection = invalid }, CT));
+
+            var alpha = Assert.Single(Find(collection, Builders<ContractDocument>.Filter.Eq(it => it.Name, "alpha")));
+            Assert.Equal(1, alpha.Counter);
+        }
+
+        [Fact]
+        public void Find_Projection_MixingInclusionAndExclusion_Throws()
+        {
+            var collection = Seed(NewCollection());
+
+            var exception = Assert.Throws<MongoCommandException>(() => collection.Find(it => it.Name == "alpha")
+                .Project(Builders<ContractDocument>.Projection.Include(it => it.Counter).Exclude(it => it.Name)).ToList(CT));
+            Assert.Equal(31254, exception.Code);
+        }
+
+        [Fact]
+        public void Find_ExpressionProjection_InFindOptions()
+        {
+            var collection = Seed(NewCollection());
+
+            var rows = collection.FindSync(Builders<ContractDocument>.Filter.Empty, new FindOptions<ContractDocument, ContractProjection>
+            {
+                Sort = Builders<ContractDocument>.Sort.Ascending(it => it.Name),
+                Projection = Builders<ContractDocument>.Projection.Expression(it => new ContractProjection { Name = it.Name, IsBig = it.Counter > 3 })
+            }, CT).ToList(CT);
+
+            Assert.Equal(["alpha", "beta", "gamma"], rows.Select(it => it.Name));
+            Assert.Equal([false, true, true], rows.Select(it => it.IsBig));
+        }
+
+        public class ContractProjection
+        {
+            public string Name { get; set; } = null!;
+            public bool IsBig { get; set; }
+        }
+
+        [Fact]
+        public void FindOneAndUpdate_WithProjection()
+        {
+            var collection = Seed(NewCollection());
+
+            var after = collection.FindOneAndUpdate<ContractDocument, BsonDocument>(it => it.Name == "alpha", Builders<ContractDocument>.Update.Inc(it => it.Counter, 1),
+                new FindOneAndUpdateOptions<ContractDocument, BsonDocument>
+                {
+                    ReturnDocument = ReturnDocument.After,
+                    Projection = Builders<ContractDocument>.Projection.Include(it => it.Counter).Exclude(it => it.Id)
+                }, CT);
+
+            Assert.Equal(new BsonDocument("Counter", 2), after);
+        }
+
+        #endregion
     }
 }
