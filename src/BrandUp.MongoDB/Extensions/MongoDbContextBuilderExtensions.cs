@@ -1,10 +1,9 @@
 ﻿using Microsoft.Extensions.DependencyInjection;
 using MongoDB.Bson.Serialization.Conventions;
-using MongoDB.Driver;
 
 namespace BrandUp.MongoDB
 {
-    /// <summary>Fluent helpers for <see cref="IMongoDbContextBuilder"/>.</summary>
+    /// <summary>Fluent helpers for <see cref="MongoDbContextBuilder{TContext}"/>; each returns the builder it was called on.</summary>
     public static class MongoDbContextBuilderExtensions
     {
         /// <summary>
@@ -20,17 +19,9 @@ namespace BrandUp.MongoDB
             return builder;
         }
 
-        /// <summary>Registers an extra document type as a collection, beyond what was auto-discovered from the context properties.</summary>
-        public static IMongoDbContextBuilder AddCollection<TDocument>(this IMongoDbContextBuilder builder)
-            where TDocument : class
-        {
-            builder.RegisterCollection(typeof(TDocument));
-
-            return builder;
-        }
-
         /// <summary>Serialises element names in camelCase for all document types reachable from this context.</summary>
-        public static IMongoDbContextBuilder UseCamelCaseElementName(this IMongoDbContextBuilder builder)
+        public static MongoDbContextBuilder<TContext> UseCamelCaseElementName<TContext>(this MongoDbContextBuilder<TContext> builder)
+            where TContext : MongoDbContext
         {
             builder.Conventions.Add(new CamelCaseElementNameConvention());
 
@@ -38,43 +29,34 @@ namespace BrandUp.MongoDB
         }
 
         /// <summary>Configures null-handling: when true, null property values are omitted from the BSON document.</summary>
-        public static IMongoDbContextBuilder UseIgnoreIfNull(this IMongoDbContextBuilder builder, bool ignoreIfNull)
+        public static MongoDbContextBuilder<TContext> UseIgnoreIfNull<TContext>(this MongoDbContextBuilder<TContext> builder, bool ignoreIfNull)
+            where TContext : MongoDbContext
         {
             builder.Conventions.Add(new IgnoreIfNullConvention(ignoreIfNull));
 
             return builder;
         }
 
-        /// <summary>Configures default-value handling: when true, default(T) property values are omitted from the BSON document.</summary>
-        public static IMongoDbContextBuilder UseIgnoreIfDefault(this IMongoDbContextBuilder builder, bool ignoreIfDefault)
+        /// <summary>
+        /// Lets documents carrying elements their class does not declare be read: such elements are skipped instead of failing
+        /// the whole document with <c>FormatException</c>. Typical source is a newer application version writing a field the running
+        /// one does not know yet. Applies to every type reachable from the context, dictionary values included
+        /// (<see cref="MongoDbContextBuilder{TContext}.ReachableTypeConventions"/>). Skipped elements are lost when the document is replaced
+        /// as a whole, unless its class declares a <c>[BsonExtraElements]</c> member to keep them.
+        /// </summary>
+        public static MongoDbContextBuilder<TContext> UseIgnoreExtraElements<TContext>(this MongoDbContextBuilder<TContext> builder)
+            where TContext : MongoDbContext
         {
-            builder.Conventions.Add(new IgnoreIfDefaultConvention(ignoreIfDefault));
+            builder.ReachableTypeConventions.Add(new IgnoreExtraElementsConvention(true));
 
             return builder;
         }
 
-        /// <summary>
-        /// Customises the <see cref="MongoCollectionSettings"/> and/or <see cref="CreateCollectionOptions"/>
-        /// used when the collection for <typeparamref name="TDocument"/> is resolved.
-        /// </summary>
-        /// <typeparam name="TDocument">The document type previously registered on the builder.</typeparam>
-        /// <param name="builder">The context builder.</param>
-        /// <param name="configureSettings">Optional hook applied to <see cref="MongoCollectionSettings"/> before the collection is fetched.</param>
-        /// <param name="configureCreate">Optional hook applied to <see cref="CreateCollectionOptions"/> when the collection is missing and about to be created.</param>
-        /// <exception cref="InvalidOperationException">Thrown if no collection for <typeparamref name="TDocument"/> has been registered.</exception>
-        public static IMongoDbContextBuilder ConfigureCollection<TDocument>(
-            this IMongoDbContextBuilder builder,
-            Action<MongoCollectionSettings>? configureSettings = null,
-            Action<CreateCollectionOptions>? configureCreate = null)
-            where TDocument : class
+        /// <summary>Configures default-value handling: when true, default(T) property values are omitted from the BSON document.</summary>
+        public static MongoDbContextBuilder<TContext> UseIgnoreIfDefault<TContext>(this MongoDbContextBuilder<TContext> builder, bool ignoreIfDefault)
+            where TContext : MongoDbContext
         {
-            var metadata = builder.Collections.OfType<MongoDbCollectionMetadata<TDocument>>().FirstOrDefault()
-                ?? throw new InvalidOperationException($"Collection for document type {typeof(TDocument).FullName} is not registered.");
-
-            if (configureSettings != null)
-                metadata.ConfigureSettings = configureSettings;
-            if (configureCreate != null)
-                metadata.ConfigureCreate = configureCreate;
+            builder.Conventions.Add(new IgnoreIfDefaultConvention(ignoreIfDefault));
 
             return builder;
         }

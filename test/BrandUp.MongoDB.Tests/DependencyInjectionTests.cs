@@ -160,6 +160,28 @@ namespace BrandUp.MongoDB.Tests
         }
 
         [Fact]
+        public void FluentChain_KeepsBuilderType_SoAddExtensionCanComeLast()
+        {
+            var services = new ServiceCollection();
+
+            services
+                .AddSingleton<TestService>()
+                .AddFakeMongoDb();
+
+            // Defaults only: conventions are registered process-wide per context type.
+            var builder = services
+                .AddMongoDbContext<TestDbContext>(options => options.DatabaseName = "Test")
+                .UseIgnoreIfDefault(false)
+                .ConfigureCollection<TaskDocument>(configureSettings: _ => { })
+                .AddExtension<TestDbContext, IWorkerDbContext>();
+
+            Assert.IsType<MongoDbContextBuilder<TestDbContext>>(builder);
+
+            using var scope = services.BuildServiceProvider();
+            Assert.Same(scope.GetRequiredService<TestDbContext>(), scope.GetRequiredService<IWorkerDbContext>());
+        }
+
+        [Fact]
         public void ConfigureMongoDbContext_LayersOptionsOverAddMongoDbContext()
         {
             var services = new ServiceCollection();

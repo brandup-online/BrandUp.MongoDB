@@ -58,8 +58,19 @@ services
     .AddExtension<WebSiteDbContext, ICommentsDbContext>()
     .UseCamelCaseElementName()
     .UseIgnoreIfNull(true)
-    .UseIgnoreIfDefault(false);
+    .UseIgnoreIfDefault(false)
+    .UseIgnoreExtraElements();
 ```
+
+Conventions apply to the document types reachable from the context: collection documents,
+their known subtypes, base types, nested objects, list and array items. Dictionary values are
+not part of that graph, so `UseCamelCaseElementName` and the null/default handling leave them as they are.
+
+`UseIgnoreExtraElements()` is opt-in. With it, an element the class does not declare is skipped
+instead of failing the whole document with `FormatException`. This covers a field written by a newer
+application version during a rolling deploy or after a rollback. It applies to dictionary values and
+the types nested in them too. A skipped element is dropped when the document is replaced as a whole;
+declare a `[BsonExtraElements] BsonDocument ExtraElements` member on the document to keep it.
 
 ## Resolve and use
 

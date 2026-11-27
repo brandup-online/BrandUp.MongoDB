@@ -69,7 +69,7 @@ namespace BrandUp.MongoDB.Tests
         [Fact]
         public void AddCollection_RegistersNewType()
         {
-            IMongoDbContextBuilder builder = CreateBuilder();
+            var builder = CreateBuilder();
 
             builder.AddCollection<StandaloneDocument>();
 
