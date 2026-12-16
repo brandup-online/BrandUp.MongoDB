@@ -7,14 +7,14 @@
 
 	<ItemGroup>
 		<!-- Microsoft.Extensions -->
-		<PackageVersion Include="Microsoft.Extensions.Configuration" Version="10.0.12" />
-		<PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="10.0.12" />
-		<PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.12" />
-		<PackageVersion Include="Microsoft.Extensions.Options" Version="10.0.12" />
+		<PackageVersion Include="Microsoft.Extensions.Configuration" Version="10.0.16" />
+		<PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="10.0.16" />
+		<PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.16" />
+		<PackageVersion Include="Microsoft.Extensions.Options" Version="10.0.16" />
 
 		<!-- MongoDB -->
-		<PackageVersion Include="MongoDB.Driver" Version="3.12.0" />
-		<PackageVersion Include="EphemeralMongo" Version="3.2.0" />
+		<PackageVersion Include="MongoDB.Driver" Version="3.14.1" />
+		<PackageVersion Include="EphemeralMongo" Version="3.4.0" />
 		<PackageVersion Include="Mongo2Go" Version="5.0.0" />
 
 		<!--
@@ -22,17 +22,17 @@
 		  Do not move to 1.0.0: it is unlisted and deprecated on nuget.org as an accidental publish
 		  ("Build mistake"); 0.50.x is the latest real release line.
 		-->
-		<PackageVersion Include="SharpCompress" Version="0.50.4" />
+		<PackageVersion Include="SharpCompress" Version="0.50.12" />
 
 		<!-- Build -->
-		<PackageVersion Include="Microsoft.SourceLink.GitHub" Version="10.0.401" />
+		<PackageVersion Include="Microsoft.SourceLink.GitHub" Version="10.0.405" />
 
 		<!-- Testing -->
-		<PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.10.1" />
-		<PackageVersion Include="Microsoft.Testing.Extensions.CodeCoverage" Version="18.11.2" />
-		<PackageVersion Include="Microsoft.Testing.Extensions.TrxReport" Version="2.4.1" />
-		<PackageVersion Include="xunit.runner.visualstudio" Version="4.0.0" />
-		<PackageVersion Include="xunit.v3" Version="4.0.1" />
+		<PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+		<PackageVersion Include="Microsoft.Testing.Extensions.CodeCoverage" Version="18.12.0" />
+		<PackageVersion Include="Microsoft.Testing.Extensions.TrxReport" Version="2.5.3" />
+		<PackageVersion Include="xunit.runner.visualstudio" Version="4.0.2" />
+		<PackageVersion Include="xunit.v3" Version="4.0.4" />
 	</ItemGroup>
 
 </Project>
