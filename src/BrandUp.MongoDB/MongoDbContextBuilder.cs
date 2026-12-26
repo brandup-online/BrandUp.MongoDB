@@ -327,7 +327,11 @@ namespace BrandUp.MongoDB
 
         #endregion
 
-        /// <summary>Registers the conventions and creates the context once; later calls return the same instance.</summary>
+        /// <summary>
+        /// Registers the conventions and creates the context; later calls return the same instance. The context is remembered
+        /// only once it is fully initialized, so a failed call leaves nothing behind and the next one starts over.
+        /// Does not wait for the server: collection preparation (<see cref="MongoDbContext.EnsureCollectionsAsync"/>) starts in the background.
+        /// </summary>
         public TContext Build(IServiceProvider serviceProvider)
         {
             if (dbContext != null)
@@ -349,10 +353,12 @@ namespace BrandUp.MongoDB
                 constructorParams[i] = service;
             }
 
-            dbContext = (TContext)constructor.Invoke(constructorParams);
-            dbContext.Initialize(serviceProvider, collections);
+            var context = (TContext)constructor.Invoke(constructorParams);
+            context.Initialize(serviceProvider, collections);
 
-            return dbContext;
+            dbContext = context;
+            context.StartEnsureCollections();
+            return context;
         }
     }
 }

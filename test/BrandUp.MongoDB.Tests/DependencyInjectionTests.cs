@@ -68,7 +68,7 @@ namespace BrandUp.MongoDB.Tests
         }
 
         [Fact]
-        public void ConfigureCollection_InvokesBothHooksOnInitialize()
+        public void ConfigureCollection_InvokesBothHooksOnFirstUse()
         {
             CreateCollectionOptions? observedCreate = null;
             MongoCollectionSettings? observedSettings = null;
@@ -95,7 +95,9 @@ namespace BrandUp.MongoDB.Tests
             using var scope = services.BuildServiceProvider();
             var dbContext = scope.GetRequiredService<TestDbContext>();
 
-            Assert.NotNull(dbContext);
+            // Preparation starts in the background on resolve; the first use waits for it.
+            Assert.NotNull(dbContext.Tasks);
+
             Assert.NotNull(observedSettings);
             Assert.False(observedSettings!.AssignIdOnInsert);
             Assert.NotNull(observedCreate);

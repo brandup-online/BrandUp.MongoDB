@@ -9,7 +9,7 @@ namespace BrandUp.MongoDB.Testing.EphemeralMongo.Tests
     public class CollectionConfigurationTest
     {
         [Fact]
-        public void Capped_FromAttribute_IsCreatedCapped()
+        public async Task Capped_FromAttribute_IsCreatedCapped()
         {
             var services = new ServiceCollection();
             services.AddEphemeralMongoDb();
@@ -17,6 +17,7 @@ namespace BrandUp.MongoDB.Testing.EphemeralMongo.Tests
 
             using var scope = services.BuildServiceProvider();
             var dbContext = EphemeralMongoEnvironment.ResolveOrSkip<CappedEventsDbContext>(scope);
+            await dbContext.EnsureCollectionsAsync(TestContext.Current.CancellationToken);
 
             var options = GetCollectionOptions(dbContext.Database, "capped_events");
 
@@ -26,7 +27,7 @@ namespace BrandUp.MongoDB.Testing.EphemeralMongo.Tests
         }
 
         [Fact]
-        public void BlockCompressor_FromAttribute_SetsWiredTigerConfigString()
+        public async Task BlockCompressor_FromAttribute_SetsWiredTigerConfigString()
         {
             var services = new ServiceCollection();
             services.AddEphemeralMongoDb();
@@ -34,6 +35,7 @@ namespace BrandUp.MongoDB.Testing.EphemeralMongo.Tests
 
             using var scope = services.BuildServiceProvider();
             var dbContext = EphemeralMongoEnvironment.ResolveOrSkip<CompressedEventsDbContext>(scope);
+            await dbContext.EnsureCollectionsAsync(TestContext.Current.CancellationToken);
 
             var options = GetCollectionOptions(dbContext.Database, "compressed_events");
 
@@ -54,6 +56,7 @@ namespace BrandUp.MongoDB.Testing.EphemeralMongo.Tests
 
             using var scope = services.BuildServiceProvider();
             var dbContext = EphemeralMongoEnvironment.ResolveOrSkip<ValidatedPeopleDbContext>(scope);
+            await dbContext.EnsureCollectionsAsync(TestContext.Current.CancellationToken);
 
             var options = GetCollectionOptions(dbContext.Database, "validated_people");
             Assert.True(options.Contains("validator"));
@@ -87,8 +90,9 @@ namespace BrandUp.MongoDB.Testing.EphemeralMongo.Tests
 
             Assert.False(GetCollectionOptions(database, "reconcile_people").Contains("validator"));
 
-            // Resolving the context reconciles the declared validator onto the existing collection.
+            // Preparing the collections reconciles the declared validator onto the existing collection.
             var dbContext = scope.GetRequiredService<ReconcilePeopleDbContext>();
+            await dbContext.EnsureCollectionsAsync(TestContext.Current.CancellationToken);
 
             Assert.True(GetCollectionOptions(database, "reconcile_people").Contains("validator"));
 

@@ -81,6 +81,60 @@ var commentsDbContext = serviceProvider.GetRequiredService<ICommentsDbContext>()
 await dbContext.Articles.InsertOneAsync(new ArticleDocument { /* ... */ });
 ```
 
+## When MongoDB is unavailable
+
+Resolving a context never waits for the server, so the context, and the host that resolves it at start-up,
+comes up even while MongoDB is down or still starting.
+
+Collections are prepared in the background as soon as the context is created: the context lists the database's
+collections once, creates the missing ones with their declared parameters and, with `UpdateExistingCollections`,
+reconciles the existing ones. A successful preparation is not repeated for the lifetime of the context.
+`GetCollection`, the collection properties and `IMongoDbCollectionMetadata.Collection` wait for it, so a
+collection is never handed out before it exists with its declared parameters.
+
+While the server is unreachable, that wait ends with the driver's `TimeoutException` (`A timeout occurred
+after 30000ms selecting a server`), just like any query would. Nothing is remembered from a failed attempt:
+the next call tries again, and once the server is back the context works without a process restart.
+Callers that arrive while an attempt is in progress wait for that attempt instead of starting their own.
+
+Two cases still need the collections to exist first. A write that bypasses the context
+(`Database.GetCollection<T>("name")`, another application) creates a missing collection implicitly, without its
+declared parameters. A collection created while a multi-document transaction is open makes that transaction fail
+with a transient error. Await `EnsureCollectionsAsync` at start-up to rule both out; a hosted service that retries
+until the server answers keeps the host itself independent of the database:
+
+```csharp
+public class MongoDbWarmUp(WebSiteDbContext dbContext, ILogger<MongoDbWarmUp> logger) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        var delay = TimeSpan.FromSeconds(1);
+        while (true)
+        {
+            try
+            {
+                await dbContext.EnsureCollectionsAsync(stoppingToken);
+                return;
+            }
+            catch (Exception ex) when (ex is TimeoutException or MongoConnectionException)
+            {
+                logger.LogWarning(ex, "MongoDB is not available, retrying in {Delay}.", delay);
+                await Task.Delay(delay, stoppingToken);
+                delay = TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, TimeSpan.FromMinutes(1).Ticks));
+            }
+        }
+    }
+}
+```
+
+The driver reconnects on its own after an outage. How long one call waits for the server is set in the
+connection string: `serverSelectionTimeoutMS` (default 30 s) and `connectTimeoutMS` (default 30 s), for example
+`mongodb://db:27017/?serverSelectionTimeoutMS=5000`.
+
+A `BackgroundService` whose `ExecuteAsync` throws stops the whole host by default
+(`HostOptions.BackgroundServiceExceptionBehavior = StopHost`). Catch `TimeoutException` and
+`MongoConnectionException` inside long-running workers and retry, as above, rather than letting them escape.
+
 ## Transactions (`await using`)
 
 `MongoDbSession` is registered per DI scope. `ITransactionFactory` and
@@ -156,7 +210,8 @@ index) and indexes — including TTL — are deliberately out of scope.
 
 By default parameters are applied only when a collection is **created**. Enable
 `UpdateExistingCollections` to also reconcile declared parameters onto an existing
-collection (via the `collMod` command) when the context initializes. Only fields that
+collection (via the `collMod` command) when the context prepares its collections (see
+[When MongoDB is unavailable](#when-mongodb-is-unavailable)). Only fields that
 actually differ are sent, so it is a no-op when nothing changed.
 
 ```csharp
@@ -169,7 +224,7 @@ services.AddMongoDbContext<WebSiteDbContext>(options =>
 
 > Disabled by default to avoid unexpected schema changes against a live database. Note that
 > MongoDB rounds a capped collection's size up to a multiple of 256 bytes — declare sizes on
-> that boundary to avoid a harmless `collMod` resize on every start-up.
+> that boundary to avoid a harmless `collMod` resize every time a process prepares its collections.
 
 ### Escape hatch — raw driver options from DI
 

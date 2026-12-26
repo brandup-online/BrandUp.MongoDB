@@ -7,13 +7,32 @@ namespace BrandUp.MongoDB
     /// <summary>
     /// Per-document-type registration on a <see cref="MongoDbContext"/>. Holds the collection name
     /// derived from <see cref="MongoCollectionAttribute"/>, the resolved <see cref="IMongoCollection{TDocument}"/>,
-    /// the declared collection <see cref="Configuration"/>, and optional configuration hooks applied during context initialization.
+    /// the declared collection <see cref="Configuration"/>, and optional configuration hooks applied when the owning context
+    /// prepares its collections (see <see cref="MongoDbContext.EnsureCollectionsAsync"/>).
     /// </summary>
     public class MongoDbCollectionMetadata<TDocument> : IMongoDbCollectionMetadata
         where TDocument : class
     {
-        /// <summary>The resolved collection handle. Available after the owning context has been initialized.</summary>
-        public IMongoCollection<TDocument> Collection { get; private set; } = null!;
+        const int NamespaceExistsErrorCode = 48;
+
+        MongoDbContext? owner;
+        IMongoCollection<TDocument>? collection;
+
+        /// <summary>
+        /// The collection handle. The first read on a context waits for <see cref="MongoDbContext.EnsureCollectionsAsync"/>,
+        /// so the collection exists with its declared parameters before it is handed out.
+        /// </summary>
+        /// <exception cref="InvalidOperationException">The metadata is not attached to an initialized context.</exception>
+        /// <exception cref="TimeoutException">The collections are not prepared yet and the server could not be reached.</exception>
+        public IMongoCollection<TDocument> Collection
+        {
+            get
+            {
+                var context = owner ?? throw new InvalidOperationException($"Collection \"{Name}\" is not attached to an initialized context.");
+                context.EnsureCollections();
+                return collection!;
+            }
+        }
 
         /// <summary>
         /// Collection parameters declared via <see cref="MongoCollectionAttribute"/> and
@@ -80,22 +99,33 @@ namespace BrandUp.MongoDB
 
         public string Name { get; }
         public Type DocumentType { get; } = typeof(TDocument);
-        void IMongoDbCollectionMetadata.Initialize(MongoDbContext dbContext, bool updateExisting, CancellationToken cancellationToken)
+        void IMongoDbCollectionMetadata.Attach(MongoDbContext dbContext) => owner = dbContext;
+
+        async Task IMongoDbCollectionMetadata.EnsureCreatedAsync(IMongoDatabase database, ISet<string> existingNames, bool updateExisting, CancellationToken cancellationToken)
         {
-            var collectionNames = dbContext.Database.ListCollectionNames(cancellationToken: cancellationToken).ToList(cancellationToken);
-            var exists = collectionNames.Any(name => name.Equals(Name, StringComparison.InvariantCultureIgnoreCase));
-            if (!exists)
+            var created = false;
+            if (!existingNames.Contains(Name))
             {
                 var createOptions = BuildCreateOptions();
                 ConfigureCreate?.Invoke(createOptions);
-                dbContext.Database.CreateCollection(Name, createOptions, cancellationToken);
+                try
+                {
+                    await database.CreateCollectionAsync(Name, createOptions, cancellationToken).ConfigureAwait(false);
+                    created = true;
+                }
+                catch (MongoCommandException ex) when (ex.Code == NamespaceExistsErrorCode)
+                {
+                    // Another instance created it between the listing and this call.
+                }
+                existingNames.Add(Name);
             }
-            else if (updateExisting)
-                ReconcileExisting(dbContext.Database, cancellationToken);
+
+            if (!created && updateExisting)
+                await ReconcileExistingAsync(database, cancellationToken).ConfigureAwait(false);
 
             var collectionSettings = new MongoCollectionSettings();
             ConfigureSettings?.Invoke(collectionSettings);
-            Collection = dbContext.Database.GetCollection<TDocument>(Name, collectionSettings);
+            collection = database.GetCollection<TDocument>(Name, collectionSettings);
         }
 
         #endregion
@@ -143,12 +173,12 @@ namespace BrandUp.MongoDB
         /// <c>collMod</c> (validation, capped size, change-stream pre/post images). Only fields that actually
         /// differ from the current options are sent, so this is a no-op when nothing changed.
         /// </summary>
-        void ReconcileExisting(IMongoDatabase database, CancellationToken cancellationToken)
+        async Task ReconcileExistingAsync(IMongoDatabase database, CancellationToken cancellationToken)
         {
             if (!Configuration.HasUpdatableParameters)
                 return;
 
-            var current = GetCurrentOptions(database, cancellationToken);
+            var current = await GetCurrentOptionsAsync(database, cancellationToken).ConfigureAwait(false);
             var command = new BsonDocument { { "collMod", Name } };
 
             if (Configuration.Validator != null && !Configuration.Validator.Equals(current.GetValue("validator", BsonNull.Value)))
@@ -188,13 +218,14 @@ namespace BrandUp.MongoDB
             if (command.ElementCount == 1) // only the "collMod" element: nothing differs
                 return;
 
-            database.RunCommand<BsonDocument>(command, cancellationToken: cancellationToken);
+            await database.RunCommandAsync<BsonDocument>(command, cancellationToken: cancellationToken).ConfigureAwait(false);
         }
 
-        BsonDocument GetCurrentOptions(IMongoDatabase database, CancellationToken cancellationToken)
+        async Task<BsonDocument> GetCurrentOptionsAsync(IMongoDatabase database, CancellationToken cancellationToken)
         {
             var listOptions = new ListCollectionsOptions { Filter = Builders<BsonDocument>.Filter.Eq("name", Name) };
-            var description = database.ListCollections(listOptions, cancellationToken).ToList(cancellationToken).FirstOrDefault();
+            using var cursor = await database.ListCollectionsAsync(listOptions, cancellationToken).ConfigureAwait(false);
+            var description = (await cursor.ToListAsync(cancellationToken).ConfigureAwait(false)).FirstOrDefault();
             return description != null && description.TryGetValue("options", out var options) && options.IsBsonDocument
                 ? options.AsBsonDocument
                 : new BsonDocument();
@@ -240,12 +271,13 @@ namespace BrandUp.MongoDB
         /// <summary>The .NET type of the documents stored in this collection.</summary>
         Type DocumentType { get; }
 
+        /// <summary>Attaches the metadata to the context that prepares its collection. Does not contact the server.</summary>
+        internal void Attach(MongoDbContext dbContext);
+
         /// <summary>
-        /// Resolves the underlying <see cref="IMongoCollection{TDocument}"/> handle. Invoked once by the owning context.
+        /// Creates the collection with its declared parameters when it is not in <paramref name="existingNames"/>, otherwise,
+        /// when <paramref name="updateExisting"/> is set, reconciles the parameters onto it via <c>collMod</c>. Then resolves the handle.
         /// </summary>
-        /// <param name="dbContext">The owning context.</param>
-        /// <param name="updateExisting">When true, declared parameters are reconciled onto an already-existing collection via <c>collMod</c>.</param>
-        /// <param name="cancellationToken">Cancellation token.</param>
-        void Initialize(MongoDbContext dbContext, bool updateExisting = false, CancellationToken cancellationToken = default);
+        internal Task EnsureCreatedAsync(IMongoDatabase database, ISet<string> existingNames, bool updateExisting, CancellationToken cancellationToken);
     }
 }
