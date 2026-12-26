@@ -7,13 +7,11 @@
 
 	<ItemGroup>
 		<!-- Microsoft.Extensions -->
-		<PackageVersion Include="Microsoft.Extensions.Configuration" Version="10.0.16" />
-		<PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="10.0.16" />
-		<PackageVersion Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="10.0.16" />
-		<PackageVersion Include="Microsoft.Extensions.Options" Version="10.0.16" />
+		<PackageVersion Include="Microsoft.Extensions.Configuration" Version="11.0.1" />
+		<PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="11.0.1" />
 
 		<!-- MongoDB -->
-		<PackageVersion Include="MongoDB.Driver" Version="3.14.1" />
+		<PackageVersion Include="MongoDB.Driver" Version="3.14.2" />
 		<PackageVersion Include="EphemeralMongo" Version="3.4.0" />
 		<PackageVersion Include="Mongo2Go" Version="5.0.0" />
 
@@ -25,7 +23,7 @@
 		<PackageVersion Include="SharpCompress" Version="0.50.12" />
 
 		<!-- Build -->
-		<PackageVersion Include="Microsoft.SourceLink.GitHub" Version="10.0.405" />
+		<PackageVersion Include="Microsoft.SourceLink.GitHub" Version="11.0.101" />
 
 		<!-- Testing -->
 		<PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />

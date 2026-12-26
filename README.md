@@ -14,6 +14,8 @@ NuGet: [BrandUp.MongoDB](https://www.nuget.org/packages/BrandUp.MongoDB/)
 dotnet add package BrandUp.MongoDB
 ```
 
+Targets .NET 11.
+
 ## Define a context
 
 Declare a class deriving from `MongoDbContext`. Each `IMongoCollection<TDocument>`
